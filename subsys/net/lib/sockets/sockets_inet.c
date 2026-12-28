@@ -141,8 +141,8 @@ static void zsock_flush_recv_q(struct net_context *ctx)
 	/* Some threads might be waiting on recv, cancel the wait */
 	sock_rx_cancel_wait(ctx);
 
-	/* Wake reader if it was sleeping */
-	(void)k_condvar_signal(&ctx->cond.recv);
+	/* Wake every reader that was sleeping */
+	(void)k_condvar_broadcast(&ctx->cond.recv);
 }
 
 /* Release a connection that accept() has not returned */
@@ -184,8 +184,8 @@ static void zsock_flush_queue(struct net_context *ctx)
 	/* Some threads might be waiting on accept, cancel the wait */
 	sock_rx_cancel_wait(ctx);
 
-	/* Wake reader if it was sleeping */
-	(void)k_condvar_signal(&ctx->cond.recv);
+	/* Wake every reader that was sleeping */
+	(void)k_condvar_broadcast(&ctx->cond.recv);
 }
 
 static int zsock_socket_internal(int family, int type, int proto)
@@ -326,7 +326,7 @@ static void zsock_accepted_cb(struct net_context *new_ctx,
 		sock_set_error(parent, -status);
 
 		sock_rx_cancel_wait(parent);
-		(void)k_condvar_signal(&parent->cond.recv);
+		(void)k_condvar_broadcast(&parent->cond.recv);
 	}
 }
 
@@ -505,8 +505,13 @@ static void zsock_received_cb(struct net_context *ctx,
 	sock_rx_put(ctx, pkt);
 
 unlock:
-	/* Wake reader if it was sleeping */
-	(void)k_condvar_signal(&ctx->cond.recv);
+	if (pkt == NULL) {
+		/* Nothing comes after the end, so it has to reach every reader */
+		(void)k_condvar_broadcast(&ctx->cond.recv);
+	} else {
+		/* Wake reader if it was sleeping */
+		(void)k_condvar_signal(&ctx->cond.recv);
+	}
 
 	(void)k_mutex_unlock(lock);
 }
@@ -581,7 +586,7 @@ static void zsock_connected_cb(struct net_context *ctx, int status, void *user_d
 
 		/* Wake pending threads, if any. */
 		sock_rx_cancel_wait(ctx);
-		(void)k_condvar_signal(&ctx->cond.recv);
+		(void)k_condvar_broadcast(&ctx->cond.recv);
 	}
 }
 
