@@ -538,6 +538,7 @@ int z_impl_k_poll_signal_raise(struct k_poll_signal *sig, int result)
 {
 	k_spinlock_key_t key = k_spin_lock(&poll_lock);
 	struct k_poll_event *poll_event;
+	int rc;
 
 	sig->result = result;
 	sig->signaled = 1U;
@@ -551,7 +552,11 @@ int z_impl_k_poll_signal_raise(struct k_poll_signal *sig, int result)
 		return 0;
 	}
 
-	int rc = signal_poll_event(poll_event, K_POLL_STATE_SIGNALED);
+	/* The signal stays raised, so nobody may go on waiting for it */
+	do {
+		rc = signal_poll_event(poll_event, K_POLL_STATE_SIGNALED);
+		poll_event = (struct k_poll_event *)sys_dlist_get(&sig->poll_events);
+	} while (poll_event != NULL);
 
 	SYS_PORT_TRACING_FUNC(k_poll_api, signal_raise, sig, rc);
 

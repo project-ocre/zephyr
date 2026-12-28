@@ -7024,8 +7024,9 @@ __syscall void k_poll_signal_check(struct k_poll_signal *sig,
  * @brief Signal a poll signal object.
  *
  * This routine makes ready a poll signal, which is basically a poll event of
- * type K_POLL_TYPE_SIGNAL. If a thread was polling on that event, it will be
- * made ready to run. A @a result value can be specified.
+ * type K_POLL_TYPE_SIGNAL. Every thread that was polling on that event will be
+ * made ready to run, and every k_work_poll item waiting on it is submitted. A
+ * @a result value can be specified.
  *
  * The poll signal contains a 'signaled' field that, when set by
  * k_poll_signal_raise(), stays set until the user sets it back to 0 with

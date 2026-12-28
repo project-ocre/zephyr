@@ -221,8 +221,9 @@ Using k_poll_signal_raise()
 ===========================
 
 One of the types of events is :c:macro:`K_POLL_TYPE_SIGNAL`: this is a "direct"
-signal to a poll event. This can be seen as a lightweight binary semaphore only
-one thread can wait for.
+signal to a poll event. This can be seen as a lightweight binary semaphore that
+stays available until it is reset. Raising it wakes every thread that waits for
+it.
 
 A poll signal is a separate object of type :c:struct:`k_poll_signal` that
 must be attached to a k_poll_event, similar to a semaphore or FIFO. It must
