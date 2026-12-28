@@ -2779,6 +2779,62 @@ ZTEST(net_socket_tls, test_poll_dtls_second_record_in_datagram)
 	k_msleep(10);
 }
 
+#define LEFTOVER_POLL_TIMEOUT_MS 2000
+
+static struct zsock_pollfd leftover_pfd;
+static int leftover_ret;
+
+static void leftover_poller(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	leftover_ret = zsock_poll(&leftover_pfd, 1, LEFTOVER_POLL_TIMEOUT_MS);
+}
+
+/* A record wakes poll(), but another thread reads a part of it before poll() runs.
+ * The TCP socket has nothing to read then. The rest of the record is inside
+ * Mbed TLS, and poll() has to report it.
+ */
+ZTEST(net_socket_tls, test_poll_tls_record_partly_read_by_other_thread)
+{
+	int old_prio = k_thread_priority_get(k_current_get());
+	uint32_t timestamp;
+	uint8_t byte;
+	int ret;
+
+	test_prepare_tls_connection(NET_AF_INET6);
+
+	/* Below the network threads, and above the poller */
+	k_thread_priority_set(k_current_get(), K_LOWEST_APPLICATION_THREAD_PRIO - 1);
+
+	leftover_pfd = (struct zsock_pollfd){.fd = new_sock, .events = ZSOCK_POLLIN};
+	leftover_ret = -1;
+	timestamp = k_uptime_get_32();
+	(void)k_thread_create(&stopper_thread, stopper_stack, K_THREAD_STACK_SIZEOF(stopper_stack),
+			      leftover_poller, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO,
+			      0, K_NO_WAIT);
+	k_msleep(10);
+
+	test_send(c_sock, TEST_STR_SMALL, strlen(TEST_STR_SMALL), 0);
+	/* TCP sends from its work queue, which does not run without this */
+	k_yield();
+	ret = zsock_recv(new_sock, &byte, sizeof(byte), ZSOCK_MSG_DONTWAIT);
+	k_thread_priority_set(k_current_get(), old_prio);
+	zassert_equal(ret, 1, "zsock_recv() failed (%d)", errno);
+
+	zassert_ok(k_thread_join(&stopper_thread, K_FOREVER));
+	zassert_equal(leftover_ret, 1, "poll() returned %d", leftover_ret);
+	zassert_equal(leftover_pfd.revents, ZSOCK_POLLIN, "revents 0x%x", leftover_pfd.revents);
+	zassert_true(k_uptime_get_32() - timestamp < LEFTOVER_POLL_TIMEOUT_MS / 2,
+		     "poll() noticed it only at its timeout");
+
+	test_sockets_close();
+
+	k_sleep(TCP_TEARDOWN_TIMEOUT);
+}
+
 ZTEST(net_socket_tls, test_poll_tls_pollout)
 {
 	int buf_optval = TLS_RECORD_OVERHEAD + sizeof(TEST_STR_SMALL) - 1;
