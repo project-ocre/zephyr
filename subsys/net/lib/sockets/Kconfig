@@ -76,6 +76,24 @@ config NET_SOCKET_MAX_SEND_WAIT
 	  The maximum time a socket is waiting for a blocked connection before
 	  returning an ENOBUFS error.
 
+config NET_SOCKETS_DGRAM_RX_SHARE
+	bool "Leave RX packets and buffers for others when a datagram socket is not read"
+	depends on NET_NATIVE
+	depends on NET_BUF_FIXED_DATA_SIZE
+	select NET_BUF_POOL_USAGE
+	help
+	  Datagrams that the application does not read stay in the receive queue
+	  of the socket. Without this option, one such socket can take all RX
+	  packets and buffers. Then nothing else receives, for example TCP.
+
+	  With this option, a socket only keeps a datagram if its queue then has
+	  no more packets and buffers than the ones that are still free. So one
+	  socket gets at most a half of them, and two sockets a third each. Other
+	  datagrams are dropped.
+
+	  A datagram can never take more than a half of CONFIG_NET_BUF_RX_COUNT,
+	  so set this to at least two times the buffers of the largest one.
+
 config NET_SOCKETS_SERVICE
 	bool "Socket service support"
 	select ZVFS

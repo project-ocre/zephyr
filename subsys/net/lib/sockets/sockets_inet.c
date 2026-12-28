@@ -121,6 +121,64 @@ static k_timeout_t zsock_get_rcvtimeo(const struct net_context *ctx)
 #endif
 }
 
+#if defined(CONFIG_NET_CONTEXT_RCVBUF) || defined(CONFIG_NET_SOCKETS_DGRAM_RX_SHARE)
+static size_t dgram_buf_count(struct net_pkt *pkt)
+{
+	size_t count = 0;
+
+	for (struct net_buf *buf = pkt->buffer; buf != NULL; buf = buf->frags) {
+		count++;
+	}
+
+	return count;
+}
+
+/* Is there room for one more datagram in the receive queue? */
+static bool dgram_has_room(struct net_context *ctx, struct net_pkt *pkt)
+{
+#if defined(CONFIG_NET_CONTEXT_RCVBUF)
+	size_t len = atomic_get(&ctx->recv_used.len);
+
+	if (ctx->options.rcvbuf > 0 && len > 0 &&
+	    len + net_pkt_get_len(pkt) > ctx->options.rcvbuf) {
+		return false;
+	}
+#endif
+
+#if defined(CONFIG_NET_SOCKETS_DGRAM_RX_SHARE)
+	if (atomic_get(&ctx->recv_used.pkts) + 1 > k_mem_slab_num_free_get(pkt->slab)) {
+		return false;
+	}
+
+	if (pkt->buffer != NULL &&
+	    atomic_get(&ctx->recv_used.bufs) + dgram_buf_count(pkt) >
+		    net_buf_get_available(net_buf_pool_get(pkt->buffer->pool_id))) {
+		return false;
+	}
+#endif
+
+	return true;
+}
+
+static void dgram_queued(struct net_context *ctx, struct net_pkt *pkt)
+{
+	(void)atomic_add(&ctx->recv_used.len, net_pkt_get_len(pkt));
+	(void)atomic_inc(&ctx->recv_used.pkts);
+	(void)atomic_add(&ctx->recv_used.bufs, dgram_buf_count(pkt));
+}
+
+static void dgram_dequeued(struct net_context *ctx, struct net_pkt *pkt)
+{
+	(void)atomic_sub(&ctx->recv_used.len, net_pkt_get_len(pkt));
+	(void)atomic_dec(&ctx->recv_used.pkts);
+	(void)atomic_sub(&ctx->recv_used.bufs, dgram_buf_count(pkt));
+}
+#else
+#define dgram_has_room(ctx, pkt) true
+#define dgram_queued(ctx, pkt)
+#define dgram_dequeued(ctx, pkt)
+#endif /* CONFIG_NET_CONTEXT_RCVBUF || CONFIG_NET_SOCKETS_DGRAM_RX_SHARE */
+
 /* Release the packets in the receive queue of a socket */
 static void zsock_flush_recv_q(struct net_context *ctx)
 {
@@ -133,6 +191,9 @@ static void zsock_flush_recv_q(struct net_context *ctx)
 	for (pkt = k_fifo_get(&ctx->recv_q, K_NO_WAIT); pkt != NULL;
 	     pkt = k_fifo_get(&ctx->recv_q, K_NO_WAIT)) {
 		NET_DBG("discarding pkt %p", pkt);
+		if (net_context_get_type(ctx) != NET_SOCK_STREAM) {
+			dgram_dequeued(ctx, pkt);
+		}
 		net_pkt_unref(pkt);
 	}
 
@@ -498,6 +559,13 @@ static void zsock_received_cb(struct net_context *ctx,
 		if (zsock_stream_merge(ctx, pkt)) {
 			goto unlock;
 		}
+	} else if (dgram_has_room(ctx, pkt)) {
+		dgram_queued(ctx, pkt);
+	} else {
+		NET_DBG("DROP: ctx=%p, pkt=%p, no room in the receive queue", ctx, pkt);
+		net_stats_update_per_proto_drop(net_pkt_iface(pkt), net_context_get_proto(ctx));
+		net_pkt_unref(pkt);
+		goto unlock;
 	}
 
 	net_pkt_set_rx_stats_tick(pkt, k_cycle_get_32());
@@ -1541,6 +1609,9 @@ static ssize_t zsock_recv_dgram(struct net_context *ctx,
 		pkt = k_fifo_peek_head(&ctx->recv_q);
 	} else {
 		pkt = k_fifo_get(&ctx->recv_q, timeout);
+		if (pkt != NULL) {
+			dgram_dequeued(ctx, pkt);
+		}
 	}
 
 	if (!pkt) {

@@ -630,6 +630,9 @@ config NET_CONTEXT_RCVBUF
 	  If is possible to define the maximum socket receive buffer per socket.
 	  The default value is set by CONFIG_NET_TCP_MAX_RECV_WINDOW_SIZE. For
 	  TCP sockets, the rcvbuf will determine the receive window size.
+	  For datagram and raw sockets, it limits the bytes of the packets, with
+	  their headers, that wait to be read. One packet can always wait. There
+	  is no limit by default, see also CONFIG_NET_SOCKETS_DGRAM_RX_SHARE.
 
 config NET_CONTEXT_SNDBUF
 	bool "Add SNDBUF support to net_context"

@@ -318,6 +318,18 @@ __net_socket struct net_context {
 		/** Mutex used by condition variable */
 		struct k_mutex *lock;
 	} cond;
+
+#if defined(CONFIG_NET_CONTEXT_RCVBUF) || defined(CONFIG_NET_SOCKETS_DGRAM_RX_SHARE)
+	/** What the datagrams in recv_q take. Not used for stream sockets. */
+	struct {
+		/** Bytes, with the headers */
+		atomic_t len;
+		/** Packets */
+		atomic_t pkts;
+		/** Data buffers */
+		atomic_t bufs;
+	} recv_used;
+#endif
 #endif /* CONFIG_NET_SOCKETS */
 
 #if defined(CONFIG_NET_OFFLOAD)
