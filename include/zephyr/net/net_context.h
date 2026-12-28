@@ -305,6 +305,12 @@ __net_socket struct net_context {
 		struct k_fifo accept_q;
 	};
 
+	/** Raised when poll() has something to report for the queue: data, a
+	 *  new connection, the end of the connection or an error. It stays
+	 *  raised, so a poll() that begins to wait later sees it as well.
+	 */
+	struct k_poll_signal rx_signal;
+
 	struct {
 		/** Condition variable used when receiving data */
 		struct k_condvar recv;

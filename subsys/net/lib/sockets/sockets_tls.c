@@ -4650,11 +4650,14 @@ static int tls_poll_update_handshake(struct tls_context *ctx, const struct fd_op
 	pfd->events = waited;
 
 	ret = zvfs_fdtable_call_ioctl(vtable, obj, ZFD_IOCTL_POLL_UPDATE, pfd, pev);
-	if (ret != 0) {
+	if (ret != 0 && ret != -EAGAIN) {
 		return ret;
 	}
 
-	fired = (pfd->revents & waited) != 0;
+	/* With EAGAIN, another thread has read what arrived. That can have
+	 * completed the handshake.
+	 */
+	fired = (ret == -EAGAIN) || (pfd->revents & waited) != 0;
 	pfd->revents &= ~(ZSOCK_POLLIN | ZSOCK_POLLOUT);
 
 	ret = tls_poll_handshake_revents(ctx, events, &pfd->revents);
@@ -5123,13 +5126,19 @@ static int ztls_poll_update_ctx(struct tls_context *ctx,
 
 	ret = zvfs_fdtable_call_ioctl(vtable, obj, ZFD_IOCTL_POLL_UPDATE,
 				   pfd, pev);
-	if (ret != 0) {
+	if (ret != 0 && ret != -EAGAIN) {
 		goto exit;
 	}
 
 	if (pfd->events & ZSOCK_POLLIN) {
+		/* With EAGAIN, another thread has read what arrived. There can
+		 * be decrypted data left from it.
+		 */
+		bool again = (ret == -EAGAIN);
+
 		ret = ztls_poll_update_pollin(pfd->fd, ctx, pfd);
-		if (ret == -EAGAIN && pfd->revents == 0) {
+		if ((ret == -EAGAIN || again) && pfd->revents == 0) {
+			ret = -EAGAIN;
 			(*pev - 1)->state = K_POLL_STATE_NOT_READY;
 			goto exit;
 		} else {

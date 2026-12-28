@@ -73,7 +73,7 @@ int zcan_socket(int family, int type, int proto)
 	/* Initialize user_data, all other calls will preserve it */
 	ctx->user_data = NULL;
 
-	k_fifo_init(&ctx->recv_q);
+	sock_rx_init(ctx);
 
 	/* Condition variable is used to avoid keeping lock for a long time
 	 * when waiting data to be received
@@ -159,7 +159,7 @@ static void zcan_received_cb(struct net_context *ctx, struct net_pkt *pkt,
 				 * become non-empty, so cancel that wait.
 				 */
 				sock_set_eof(ctx);
-				k_fifo_cancel_wait(&ctx->recv_q);
+				sock_rx_cancel_wait(ctx);
 
 				NET_DBG("Marked socket %p as peer-closed", ctx);
 			} else {
@@ -171,7 +171,7 @@ static void zcan_received_cb(struct net_context *ctx, struct net_pkt *pkt,
 			/* Normal packet */
 			net_pkt_set_eof(clone, false);
 
-			k_fifo_put(&ctx->recv_q, clone);
+			sock_rx_put(ctx, clone);
 		}
 
 		if (ctx->cond.lock) {

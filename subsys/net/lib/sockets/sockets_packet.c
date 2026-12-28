@@ -62,7 +62,7 @@ static void zpacket_received_cb(struct net_context *ctx,
 			 * so cancel that wait.
 			 */
 			sock_set_eof(ctx);
-			k_fifo_cancel_wait(&ctx->recv_q);
+			sock_rx_cancel_wait(ctx);
 			NET_DBG("Marked socket %p as peer-closed", ctx);
 		} else {
 			net_pkt_set_eof(last_pkt, true);
@@ -75,7 +75,7 @@ static void zpacket_received_cb(struct net_context *ctx,
 	/* Normal packet */
 	net_pkt_set_eof(pkt, false);
 
-	k_fifo_put(&ctx->recv_q, pkt);
+	sock_rx_put(ctx, pkt);
 }
 
 
@@ -111,7 +111,7 @@ static int zpacket_socket(int family, int type, int proto)
 	ctx->user_data = NULL;
 
 	/* recv_q and accept_q are in union */
-	k_fifo_init(&ctx->recv_q);
+	sock_rx_init(ctx);
 
 	/* Register the callback so that the socket is able to receive packets
 	 * as soon as it's created.

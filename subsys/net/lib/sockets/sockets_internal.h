@@ -99,6 +99,32 @@ static inline int sock_get_error(struct net_context *ctx)
 	return ctx->sock_error;
 }
 
+/* The result of the RX signal of a socket that was never raised */
+#define SOCK_RX_NEVER_RAISED 1
+
+/* Use the functions below to add to the receive queue, or to the accept queue in
+ * the same union, and to wake who waits on it. They reach poll() as well.
+ */
+static inline void sock_rx_init(struct net_context *ctx)
+{
+	k_fifo_init(&ctx->recv_q);
+	k_poll_signal_init(&ctx->rx_signal);
+	ctx->rx_signal.result = SOCK_RX_NEVER_RAISED;
+}
+
+static inline void sock_rx_put(struct net_context *ctx, void *data)
+{
+	k_fifo_put(&ctx->recv_q, data);
+	(void)k_poll_signal_raise(&ctx->rx_signal, 0);
+}
+
+/* Set the EOF or error flag first */
+static inline void sock_rx_cancel_wait(struct net_context *ctx)
+{
+	k_fifo_cancel_wait(&ctx->recv_q);
+	(void)k_poll_signal_raise(&ctx->rx_signal, 0);
+}
+
 size_t msghdr_non_empty_iov_count(const struct net_msghdr *msg);
 
 #if defined(CONFIG_NET_SOCKETS_OBJ_CORE)

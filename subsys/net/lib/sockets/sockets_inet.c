@@ -20,6 +20,7 @@ LOG_MODULE_DECLARE(net_sock, CONFIG_NET_SOCKETS_LOG_LEVEL);
 #include <zephyr/tracing/tracing.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/net/socket_types.h>
+#include <zephyr/sys/barrier.h>
 #include <zephyr/sys/fdtable.h>
 #include <zephyr/sys/math_extras.h>
 #include <zephyr/sys/iterable_sections.h>
@@ -138,7 +139,7 @@ static void zsock_flush_recv_q(struct net_context *ctx)
 	(void)k_mutex_unlock(lock);
 
 	/* Some threads might be waiting on recv, cancel the wait */
-	k_fifo_cancel_wait(&ctx->recv_q);
+	sock_rx_cancel_wait(ctx);
 
 	/* Wake reader if it was sleeping */
 	(void)k_condvar_signal(&ctx->cond.recv);
@@ -181,7 +182,7 @@ static void zsock_flush_queue(struct net_context *ctx)
 	}
 
 	/* Some threads might be waiting on accept, cancel the wait */
-	k_fifo_cancel_wait(&ctx->accept_q);
+	sock_rx_cancel_wait(ctx);
 
 	/* Wake reader if it was sleeping */
 	(void)k_condvar_signal(&ctx->cond.recv);
@@ -221,7 +222,7 @@ static int zsock_socket_internal(int family, int type, int proto)
 	ctx->socket_data = NULL;
 
 	/* recv_q and accept_q are in union */
-	k_fifo_init(&ctx->recv_q);
+	sock_rx_init(ctx);
 
 	/* Condition variable is used to avoid keeping lock for a long time
 	 * when waiting data to be received
@@ -302,14 +303,14 @@ static void zsock_accepted_cb(struct net_context *new_ctx,
 
 	if (status == 0) {
 		/* The callback uses these as soon as it is installed */
-		k_fifo_init(&new_ctx->recv_q);
+		sock_rx_init(new_ctx);
 		k_condvar_init(&new_ctx->cond.recv);
 
 		/* This just installs a callback, so cannot fail. */
 		(void)net_context_recv(new_ctx, zsock_received_cb, K_NO_WAIT,
 				       NULL);
 
-		k_fifo_put(&parent->accept_q, new_ctx);
+		sock_rx_put(parent, new_ctx);
 
 		/* TCP context is effectively owned by both application
 		 * and the stack: stack may detect that peer closed/aborted
@@ -324,7 +325,7 @@ static void zsock_accepted_cb(struct net_context *new_ctx,
 	} else if (status < 0) {
 		sock_set_error(parent, -status);
 
-		k_fifo_cancel_wait(&parent->recv_q);
+		sock_rx_cancel_wait(parent);
 		(void)k_condvar_signal(&parent->cond.recv);
 	}
 }
@@ -480,7 +481,7 @@ static void zsock_received_cb(struct net_context *ctx,
 			 * so cancel that wait.
 			 */
 			sock_set_eof(ctx);
-			k_fifo_cancel_wait(&ctx->recv_q);
+			sock_rx_cancel_wait(ctx);
 			NET_DBG("Marked socket %p as peer-closed", ctx);
 		} else {
 			net_pkt_set_eof(last_pkt, true);
@@ -501,7 +502,7 @@ static void zsock_received_cb(struct net_context *ctx,
 
 	net_pkt_set_rx_stats_tick(pkt, k_cycle_get_32());
 
-	k_fifo_put(&ctx->recv_q, pkt);
+	sock_rx_put(ctx, pkt);
 
 unlock:
 	/* Wake reader if it was sleeping */
@@ -579,7 +580,7 @@ static void zsock_connected_cb(struct net_context *ctx, int status, void *user_d
 		sock_set_error(ctx, -status);
 
 		/* Wake pending threads, if any. */
-		k_fifo_cancel_wait(&ctx->recv_q);
+		sock_rx_cancel_wait(ctx);
 		(void)k_condvar_signal(&ctx->cond.recv);
 	}
 }
@@ -1746,6 +1747,11 @@ static size_t zsock_recv_stream_immediate(struct net_context *ctx, uint8_t **buf
 				pkt = k_fifo_get(&ctx->recv_q, K_NO_WAIT);
 				if (net_pkt_eof(pkt)) {
 					sock_set_eof(ctx);
+
+					/* Another thread can have seen the empty
+					 * queue in poll() before the flag was set
+					 */
+					sock_rx_cancel_wait(ctx);
 				}
 
 				if (IS_ENABLED(CONFIG_NET_PKT_RXTIME_STATS) ||
@@ -2036,6 +2042,29 @@ ssize_t zsock_recvmsg_ctx(struct net_context *ctx, struct net_msghdr *msg,
 	return -1;
 }
 
+static bool zsock_rx_is_pending(struct net_context *ctx)
+{
+	return !k_fifo_is_empty(&ctx->recv_q) || sock_is_eof(ctx) || sock_is_error(ctx);
+}
+
+/* Lower the RX signal when it is left over from something that was read already.
+ * Not everything that raises it holds the lock of the socket, so check again after
+ * that.
+ */
+static void zsock_rx_signal_update(struct net_context *ctx)
+{
+	if (zsock_rx_is_pending(ctx)) {
+		return;
+	}
+
+	k_poll_signal_reset(&ctx->rx_signal);
+	barrier_dmem_fence_full();
+
+	if (zsock_rx_is_pending(ctx)) {
+		(void)k_poll_signal_raise(&ctx->rx_signal, 0);
+	}
+}
+
 static int zsock_poll_prepare_ctx(struct net_context *ctx,
 				  struct zsock_pollfd *pfd,
 				  struct k_poll_event **pev,
@@ -2046,8 +2075,10 @@ static int zsock_poll_prepare_ctx(struct net_context *ctx,
 			return -ENOMEM;
 		}
 
-		(*pev)->obj = &ctx->recv_q;
-		(*pev)->type = K_POLL_TYPE_FIFO_DATA_AVAILABLE;
+		zsock_rx_signal_update(ctx);
+
+		(*pev)->obj = &ctx->rx_signal;
+		(*pev)->type = K_POLL_TYPE_SIGNAL;
 		(*pev)->mode = K_POLL_MODE_NOTIFY_ONLY;
 		(*pev)->state = K_POLL_STATE_NOT_READY;
 		(*pev)++;
@@ -2087,17 +2118,31 @@ static int zsock_poll_prepare_ctx(struct net_context *ctx,
 	return 0;
 }
 
+/* While poll() waits, another thread can close the descriptor and get its number
+ * again for a new socket, even with the same context. An event only fires when the
+ * signal is raised, and the one of a new socket was not raised yet.
+ */
+static bool zsock_poll_is_same_socket(struct net_context *ctx, struct k_poll_event *event)
+{
+	return event->signal == &ctx->rx_signal && ctx->rx_signal.result != SOCK_RX_NEVER_RAISED;
+}
+
 static int zsock_poll_update_ctx(struct net_context *ctx,
 				 struct zsock_pollfd *pfd,
 				 struct k_poll_event **pev)
 {
-	ARG_UNUSED(ctx);
+	bool retry = false;
 
 	if (pfd->events & ZSOCK_POLLIN) {
-		if (((*pev)->state != K_POLL_STATE_NOT_READY &&
-		     (*pev)->state != K_POLL_STATE_CANCELLED) ||
-		    sock_is_eof(ctx)) {
+		zsock_rx_signal_update(ctx);
+
+		if (!k_fifo_is_empty(&ctx->recv_q) || sock_is_eof(ctx)) {
 			pfd->revents |= ZSOCK_POLLIN;
+		} else if ((*pev)->state != K_POLL_STATE_NOT_READY && !sock_is_error(ctx) &&
+			   zsock_poll_is_same_socket(ctx, *pev)) {
+			/* Another thread has read the data, wait again */
+			(*pev)->state = K_POLL_STATE_NOT_READY;
+			retry = true;
 		}
 		(*pev)++;
 	}
@@ -2124,7 +2169,7 @@ static int zsock_poll_update_ctx(struct net_context *ctx,
 		pfd->revents |= ZSOCK_POLLHUP;
 	}
 
-	return 0;
+	return (retry && pfd->revents == 0) ? -EAGAIN : 0;
 }
 
 static enum tcp_conn_option get_tcp_option(int optname)
