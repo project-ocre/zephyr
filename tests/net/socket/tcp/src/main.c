@@ -3597,6 +3597,149 @@ ZTEST(net_socket_tcp, test_zsock_send_all_failure)
 	test_close(sock);
 }
 
+#define WAITER_COUNT      2
+#define WAITER_STACK_SIZE 2048
+#define WAITER_SETTLE_MS  50
+#define WAITER_WAKE_MS    1000
+
+struct waiter {
+	bool do_accept;
+	int sock;
+	int ret;
+	int err;
+};
+
+static struct waiter waiters[WAITER_COUNT];
+static struct k_thread waiter_threads[WAITER_COUNT];
+static K_THREAD_STACK_ARRAY_DEFINE(waiter_stacks, WAITER_COUNT, WAITER_STACK_SIZE);
+
+static void waiter_thread(void *p1, void *p2, void *p3)
+{
+	struct waiter *waiter = p1;
+	char byte;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	if (waiter->do_accept) {
+		waiter->ret = zsock_accept(waiter->sock, NULL, NULL);
+	} else {
+		waiter->ret = zsock_recv(waiter->sock, &byte, sizeof(byte), 0);
+	}
+
+	waiter->err = errno;
+}
+
+static void start_waiters(int sock, bool do_accept)
+{
+	for (int i = 0; i < WAITER_COUNT; i++) {
+		waiters[i] = (struct waiter){.do_accept = do_accept, .sock = sock};
+		(void)k_thread_create(&waiter_threads[i], waiter_stacks[i],
+				      K_THREAD_STACK_SIZEOF(waiter_stacks[i]), waiter_thread,
+				      &waiters[i], NULL, NULL,
+				      k_thread_priority_get(k_current_get()), 0, K_NO_WAIT);
+	}
+
+	/* Let them wait */
+	k_msleep(WAITER_SETTLE_MS);
+}
+
+static void check_waiters(int ret, int err)
+{
+	bool woke[WAITER_COUNT];
+
+	for (int i = 0; i < WAITER_COUNT; i++) {
+		woke[i] = k_thread_join(&waiter_threads[i], K_MSEC(WAITER_WAKE_MS)) == 0;
+		if (!woke[i]) {
+			k_thread_abort(&waiter_threads[i]);
+		}
+	}
+
+	for (int i = 0; i < WAITER_COUNT; i++) {
+		zexpect_true(woke[i], "thread %d did not wake", i);
+		if (woke[i]) {
+			zexpect_equal(waiters[i].ret, ret, "thread %d: %d", i, waiters[i].ret);
+			if (ret < 0) {
+				zexpect_equal(waiters[i].err, err, "thread %d: errno %d", i,
+					      waiters[i].err);
+			}
+		}
+	}
+}
+
+static void prepare_waiter_connection(int *c_sock, int *s_sock, int *new_sock)
+{
+	struct net_sockaddr_in c_saddr;
+	struct net_sockaddr_in s_saddr;
+
+	prepare_sock_tcp_v4(MY_IPV4_ADDR, ANY_PORT, c_sock, &c_saddr);
+	prepare_sock_tcp_v4(MY_IPV4_ADDR, SERVER_PORT, s_sock, &s_saddr);
+	test_bind(*s_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_listen(*s_sock);
+	test_connect(*c_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_accept(*s_sock, new_sock, NULL, NULL);
+}
+
+ZTEST(net_socket_tcp, test_peer_close_wakes_every_blocked_recv)
+{
+	int c_sock, s_sock, new_sock;
+
+	prepare_waiter_connection(&c_sock, &s_sock, &new_sock);
+	start_waiters(c_sock, false);
+	test_close(new_sock);
+	check_waiters(0, 0);
+
+	test_close(c_sock);
+	test_close(s_sock);
+	test_context_cleanup();
+}
+
+ZTEST(net_socket_tcp, test_peer_reset_wakes_every_blocked_recv)
+{
+	struct net_linger linger = {.l_onoff = 1, .l_linger = 0};
+	int c_sock, s_sock, new_sock;
+
+	prepare_waiter_connection(&c_sock, &s_sock, &new_sock);
+	start_waiters(c_sock, false);
+	zassert_ok(zsock_setsockopt(new_sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_LINGER, &linger,
+				    sizeof(linger)));
+	test_close(new_sock);
+	check_waiters(-1, ECONNRESET);
+
+	test_close(c_sock);
+	test_close(s_sock);
+	test_context_cleanup();
+}
+
+ZTEST(net_socket_tcp, test_close_wakes_every_blocked_recv)
+{
+	int c_sock, s_sock, new_sock;
+
+	prepare_waiter_connection(&c_sock, &s_sock, &new_sock);
+	start_waiters(c_sock, false);
+	test_close(c_sock);
+	check_waiters(-1, EINTR);
+
+	test_close(new_sock);
+	test_close(s_sock);
+	test_context_cleanup();
+}
+
+ZTEST(net_socket_tcp, test_close_wakes_every_blocked_accept)
+{
+	struct net_sockaddr_in s_saddr;
+	int s_sock;
+
+	prepare_sock_tcp_v4(MY_IPV4_ADDR, SERVER_PORT, &s_sock, &s_saddr);
+	test_bind(s_sock, (struct net_sockaddr *)&s_saddr, sizeof(s_saddr));
+	test_listen(s_sock);
+	start_waiters(s_sock, true);
+	test_close(s_sock);
+	check_waiters(-1, EINTR);
+
+	test_context_cleanup();
+}
+
 static void after(void *arg)
 {
 	ARG_UNUSED(arg);
