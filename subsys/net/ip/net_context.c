@@ -3244,7 +3244,9 @@ static int context_sendto(struct net_context *context,
 		goto skip_alloc;
 	}
 
-	pkt = context_alloc_pkt(context, family, alloc_len, PKT_WAIT_TIME);
+	/* The caller does not want to wait, so do not wait for a packet either */
+	pkt = context_alloc_pkt(context, family, alloc_len,
+				K_TIMEOUT_EQ(timeout, K_NO_WAIT) ? K_NO_WAIT : PKT_WAIT_TIME);
 	if (!pkt) {
 		NET_ERR("Failed to allocate net_pkt");
 		return -ENOBUFS;
