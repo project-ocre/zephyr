@@ -1245,6 +1245,122 @@ ZTEST(poll_api, test_poll_signal_persist)
 	zassert_equal(event.state, K_POLL_STATE_NOT_READY);
 }
 
+#define SIGNAL_ALL_TIMEOUT_MS 2000
+#define SIGNAL_ALL_SETTLE_MS  20
+
+struct signal_all_waiter {
+	struct k_poll_event event;
+	int rc;
+};
+
+static struct k_poll_signal signal_all;
+static struct signal_all_waiter signal_all_waiters[2];
+static struct k_thread signal_all_threads[2];
+static K_THREAD_STACK_ARRAY_DEFINE(signal_all_stacks, 2, STACK_SIZE);
+
+static void signal_all_waiter_thread(void *p1, void *p2, void *p3)
+{
+	struct signal_all_waiter *waiter = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	k_poll_event_init(&waiter->event, K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY, &signal_all);
+	waiter->rc = k_poll(&waiter->event, 1, K_MSEC(SIGNAL_ALL_TIMEOUT_MS));
+}
+
+/**
+ * @brief Test that raising a poll signal wakes every waiting thread
+ *
+ * @ingroup kernel_poll_tests
+ *
+ * @details A raised signal stays raised, so a k_poll() that begins to wait
+ * later returns at once. The threads that wait already must return as well,
+ * not only the first one.
+ *
+ * @see k_poll_signal_raise(), k_poll()
+ */
+ZTEST(poll_api, test_poll_signal_wakes_every_waiter)
+{
+	k_poll_signal_init(&signal_all);
+
+	for (size_t i = 0; i < ARRAY_SIZE(signal_all_waiters); i++) {
+		signal_all_waiters[i].rc = -EINVAL;
+		(void)k_thread_create(&signal_all_threads[i], signal_all_stacks[i],
+				      K_THREAD_STACK_SIZEOF(signal_all_stacks[i]),
+				      signal_all_waiter_thread, &signal_all_waiters[i], NULL, NULL,
+				      K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+	}
+
+	(void)k_sleep(K_MSEC(SIGNAL_ALL_SETTLE_MS));
+	zassert_ok(k_poll_signal_raise(&signal_all, SIGNAL_RESULT));
+
+	for (size_t i = 0; i < ARRAY_SIZE(signal_all_threads); i++) {
+		zassert_ok(k_thread_join(&signal_all_threads[i], K_FOREVER));
+	}
+
+	for (size_t i = 0; i < ARRAY_SIZE(signal_all_waiters); i++) {
+		zassert_equal(signal_all_waiters[i].rc, 0, "waiter %zu: %d", i,
+			      signal_all_waiters[i].rc);
+		zassert_equal(signal_all_waiters[i].event.state, K_POLL_STATE_SIGNALED,
+			      "waiter %zu", i);
+	}
+}
+
+struct signal_all_work {
+	struct k_work_poll work;
+	struct k_poll_event event;
+	struct k_sem done;
+	int result;
+};
+
+static struct signal_all_work signal_all_works[2];
+
+static void signal_all_work_handler(struct k_work *work)
+{
+	struct k_work_poll *pwork = CONTAINER_OF(work, struct k_work_poll, work);
+	struct signal_all_work *item = CONTAINER_OF(pwork, struct signal_all_work, work);
+
+	item->result = pwork->poll_result;
+	k_sem_give(&item->done);
+}
+
+/**
+ * @brief Test that raising a poll signal submits every waiting work item
+ *
+ * @ingroup kernel_poll_tests
+ *
+ * @see k_poll_signal_raise(), k_work_poll_submit()
+ */
+ZTEST(poll_api, test_poll_signal_submits_every_work_poll)
+{
+	k_poll_signal_init(&signal_all);
+
+	for (size_t i = 0; i < ARRAY_SIZE(signal_all_works); i++) {
+		struct signal_all_work *item = &signal_all_works[i];
+
+		item->result = -EINVAL;
+		zassert_ok(k_sem_init(&item->done, 0, 1));
+		k_work_poll_init(&item->work, signal_all_work_handler);
+		k_poll_event_init(&item->event, K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY,
+				  &signal_all);
+		zassert_ok(k_work_poll_submit(&item->work, &item->event, 1,
+					      K_MSEC(SIGNAL_ALL_TIMEOUT_MS)));
+	}
+
+	zassert_ok(k_poll_signal_raise(&signal_all, SIGNAL_RESULT));
+
+	/* An item that was not submitted runs at its timeout, with an error */
+	for (size_t i = 0; i < ARRAY_SIZE(signal_all_works); i++) {
+		zassert_ok(k_sem_take(&signal_all_works[i].done, K_FOREVER));
+	}
+
+	for (size_t i = 0; i < ARRAY_SIZE(signal_all_works); i++) {
+		zassert_equal(signal_all_works[i].result, 0, "item %zu: %d", i,
+			      signal_all_works[i].result);
+	}
+}
+
 /**
  * @brief Closed pipes must be poll-ready so k_pipe_read() can return -EPIPE
  *
