@@ -1,0 +1,17 @@
+common:
+  depends_on: netif
+  min_ram: 32
+  tags:
+    - net
+    - socket
+    - udp
+tests:
+  net.socket.udp_buffers:
+    extra_configs:
+      - CONFIG_NET_SOCKETS_DGRAM_RX_SHARE=y
+      - CONFIG_NET_TC_THREAD_COOPERATIVE=y
+  net.socket.udp_buffers.preempt:
+    extra_configs:
+      - CONFIG_NET_SOCKETS_DGRAM_RX_SHARE=y
+      - CONFIG_NET_TC_THREAD_PREEMPTIVE=y
+  net.socket.udp_buffers.rcvbuf: {}
