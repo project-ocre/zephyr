@@ -22,5 +22,6 @@ uint32_t timespec_to_timeoutms(int clock_id, const struct timespec *abstime)
 		return 0;
 	}
 
-	return clamp(tp_diff(abstime, &curtime) / NSEC_PER_MSEC, 0, UINT32_MAX);
+	/* Round up, because the caller must not time out before this time */
+	return clamp(DIV_ROUND_UP(tp_diff(abstime, &curtime), NSEC_PER_MSEC), 0, UINT32_MAX);
 }
