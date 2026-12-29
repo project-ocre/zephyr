@@ -523,28 +523,20 @@ static const struct ethernet_api api_funcs = {
 #endif
 };
 
-static void smsc_discard_pkt(void)
+/* Read a packet and drop it. RX_FFWD of RX_DP_CTRL is not allowed for packets of less
+ * than 4 DWORDs, and with it, QEMU never frees the space of the packet.
+ */
+static void smsc_discard_pkt(uint32_t len)
 {
-	/* TODO: */
-	/* Datasheet p.43: */
-	/* When performing a fast-forward, there must be at least 4 DWORDs
-	 * of data in the RX data FIFO for the packet being discarded. For
-	 * less than 4 DWORDs do not use RX_FFWD. In this case data must be
-	 * read from the RX data FIFO and discarded using standard PIO read
-	 * operations.
-	 */
-	SMSC9220->RX_DP_CTRL = RX_DP_CTRL_RX_FFWD;
-}
-
-static inline void smsc_wait_discard_pkt(void)
-{
-	while ((SMSC9220->RX_DP_CTRL & RX_DP_CTRL_RX_FFWD) != 0) {
+	for (uint32_t i = 0U; i < DIV_ROUND_UP(len, sizeof(uint32_t)); i++) {
+		uint32_t __unused dummy = SMSC9220->RX_DATA_PORT;
 	}
 }
 
 static int smsc_read_rx_fifo(struct net_pkt *pkt, uint32_t len)
 {
 	uint32_t buf32;
+	int ret = 0;
 
 	__ASSERT_NO_MSG(len >= 1U);
 
@@ -556,14 +548,15 @@ static int smsc_read_rx_fifo(struct net_pkt *pkt, uint32_t len)
 
 		buf32 = SMSC9220->RX_DATA_PORT;
 
-		if (net_pkt_write(pkt, &buf32, chunk)) {
-			return -1;
+		/* Read all of it, also if there is no room */
+		if (ret == 0 && net_pkt_write(pkt, &buf32, chunk) != 0) {
+			ret = -1;
 		}
 
 		len -= chunk;
 	} while (len > 0U);
 
-	return 0;
+	return ret;
 }
 
 static struct net_pkt *smsc_recv_pkt(const struct device *dev,
@@ -572,6 +565,7 @@ static struct net_pkt *smsc_recv_pkt(const struct device *dev,
 	struct eth_context *context = dev->data;
 	struct net_pkt *pkt;
 	uint32_t rem_size;
+	int ret;
 
 	/* Don't account for FCS when filling net pkt */
 	rem_size = pkt_size - 4U;
@@ -580,19 +574,20 @@ static struct net_pkt *smsc_recv_pkt(const struct device *dev,
 					   NET_AF_UNSPEC, 0, K_NO_WAIT);
 	if (!pkt) {
 		LOG_ERR("Failed to obtain RX buffer");
-		smsc_discard_pkt();
+		smsc_discard_pkt(pkt_size);
 		return NULL;
 	}
 
-	if (smsc_read_rx_fifo(pkt, rem_size) < 0) {
-		smsc_discard_pkt();
-		net_pkt_unref(pkt);
-		return NULL;
-	}
+	ret = smsc_read_rx_fifo(pkt, rem_size);
 
 	/* Discard FCS */
 	{
 		uint32_t __unused dummy = SMSC9220->RX_DATA_PORT;
+	}
+
+	if (ret < 0) {
+		net_pkt_unref(pkt);
+		return NULL;
 	}
 
 	return pkt;
@@ -629,11 +624,6 @@ static void eth_smsc911x_isr(const struct device *dev)
 		}
 
 		int_status &= ~BIT(SMSC9220_INTERRUPT_RXSTATUS_FIFO_LEVEL);
-
-		/* Make sure that any previously started discard op is
-		 * finished.
-		 */
-		smsc_wait_discard_pkt();
 
 		rx_stat = SMSC9220->RX_STAT_PORT;
 		pkt_size = BFIELD(rx_stat, RX_STAT_PORT_PKT_LEN);
