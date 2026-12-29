@@ -546,17 +546,22 @@ static int smsc_read_rx_fifo(struct net_pkt *pkt, uint32_t len)
 {
 	uint32_t buf32;
 
-	__ASSERT_NO_MSG((len & 3) == 0U && len >= 4U);
-
-	len /= 4U;
+	__ASSERT_NO_MSG(len >= 1U);
 
 	do {
+		/* The FIFO only gives whole DWORDs. The last one can have bytes
+		 * after the end of the data, and there is no room for them.
+		 */
+		uint32_t chunk = MIN(len, sizeof(buf32));
+
 		buf32 = SMSC9220->RX_DATA_PORT;
 
-		if (net_pkt_write(pkt, &buf32, sizeof(uint32_t))) {
+		if (net_pkt_write(pkt, &buf32, chunk)) {
 			return -1;
 		}
-	} while (--len);
+
+		len -= chunk;
+	} while (len > 0U);
 
 	return 0;
 }
@@ -568,10 +573,8 @@ static struct net_pkt *smsc_recv_pkt(const struct device *dev,
 	struct net_pkt *pkt;
 	uint32_t rem_size;
 
-	/* Round up to next DWORD size */
-	rem_size = (pkt_size + 3) & ~3;
 	/* Don't account for FCS when filling net pkt */
-	rem_size -= 4U;
+	rem_size = pkt_size - 4U;
 
 	pkt = net_pkt_rx_alloc_with_buffer(context->iface, rem_size,
 					   NET_AF_UNSPEC, 0, K_NO_WAIT);
@@ -590,12 +593,6 @@ static struct net_pkt *smsc_recv_pkt(const struct device *dev,
 	/* Discard FCS */
 	{
 		uint32_t __unused dummy = SMSC9220->RX_DATA_PORT;
-	}
-
-	/* Adjust len of the last buf down for DWORD alignment */
-	if (pkt_size & 3) {
-		net_pkt_update_length(pkt, net_pkt_get_len(pkt) -
-				      (4 - (pkt_size & 3)));
 	}
 
 	return pkt;
