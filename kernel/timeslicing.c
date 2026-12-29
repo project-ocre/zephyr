@@ -165,7 +165,10 @@ void z_time_slice(void)
 
 #ifdef CONFIG_SWAP_NONATOMIC
 	if (pending_current == curr) {
-		z_time_slice_reset(curr);
+		/* The thread that runs next already has its slice, which must
+		 * not be lost: nothing else gives it another one.
+		 */
+		z_time_slice_reset(_kernel.ready_q.cache);
 		z_sched_spinlock_unlock(key);
 		return;
 	}
