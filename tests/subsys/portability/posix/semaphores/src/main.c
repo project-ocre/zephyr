@@ -361,4 +361,29 @@ ZTEST(posix_semaphores, test_named_semaphore)
 	zassert_equal(nsem_get_list_len(), 0);
 }
 
+ZTEST(posix_semaphores, test_timedwait_not_too_early)
+{
+	sem_t sema;
+	struct timespec abstime;
+	struct timespec now;
+
+	zassert_ok(sem_init(&sema, 0, 0));
+
+	/* None of these is a whole number of milliseconds */
+	for (int32_t us = 100; us < 40000; us += 700) {
+		zassert_ok(clock_gettime(CLOCK_REALTIME, &abstime));
+		timespec_add(&abstime, &(struct timespec){.tv_nsec = us * NSEC_PER_USEC});
+
+		zassert_equal(sem_timedwait(&sema, &abstime), -1);
+		zassert_equal(errno, ETIMEDOUT);
+
+		zassert_ok(clock_gettime(CLOCK_REALTIME, &now));
+		zassert_true(timespec_compare(&now, &abstime) >= 0, "%d us: %lld ns too early", us,
+			     (long long)(abstime.tv_sec - now.tv_sec) * NSEC_PER_SEC +
+				     abstime.tv_nsec - now.tv_nsec);
+	}
+
+	zassert_ok(sem_destroy(&sema));
+}
+
 ZTEST_SUITE(posix_semaphores, NULL, NULL, NULL, NULL, NULL);
